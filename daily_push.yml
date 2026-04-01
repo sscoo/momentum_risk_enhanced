@@ -1,0 +1,37 @@
+name: 每日动量策略信号推送
+
+on:
+  # ⏰ 定时触发：UTC 08:05 = 北京时间 16:05（A股收盘后5分钟）
+  schedule:
+    - cron: '5 8 * * 1-5'   # 周一至周五
+  # 🖱️ 支持手动在 GitHub 网页触发（测试用）
+  workflow_dispatch:
+
+jobs:
+  push-signal:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      # 1. 检出代码
+      - name: 📂 检出代码
+        uses: actions/checkout@v4
+
+      # 2. 配置 Python 环境
+      - name: 🐍 配置 Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+          cache: 'pip'
+
+      # 3. 安装依赖
+      - name: 📦 安装依赖
+        run: pip install -r requirements.txt
+
+      # 4. 运行推送脚本
+      - name: 🚀 运行每日信号推送
+        env:
+          # 从 GitHub Secrets 注入（在仓库 Settings → Secrets 中配置）
+          PUSHPLUS_TOKEN: ${{ secrets.PUSHPLUS_TOKEN }}
+          WECOM_WEBHOOK: ${{ secrets.WECOM_WEBHOOK }}
+        run: python daily_signal_push.py
