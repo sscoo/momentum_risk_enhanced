@@ -104,8 +104,12 @@ def load_modules():
 
 def get_today_signal():
     """
-    获取今日持仓信号，返回包含关键信息的字典
+    获取今日持仓信号（含完整增强风险管理逻辑）
+
+    核心：使用 backtest_with_enhanced_risk_control() 而非 calculate_enhanced_signals()，
+    确保峰值回撤强制退出、动量衰减检测、冷却期过滤等风控逻辑全部生效。
     """
+    import pandas as pd
     ds, strategy_mod = load_modules()
 
     print("📡 正在获取 ETF 数据...")
@@ -117,35 +121,73 @@ def get_today_signal():
     EnhancedRiskMomentumStrategy = strategy_mod.EnhancedRiskMomentumStrategy
     strategy = EnhancedRiskMomentumStrategy(etf_data, **STRATEGY_CONFIG)
 
-    # 只计算信号，不做完整回测（节省时间）
-    print("🔍 计算今日信号...")
-    signals_df = strategy.calculate_enhanced_signals()
+    # ✅ 使用完整风控回测（含峰值回撤强制退出、动量衰减检测、冷却期等）
+    # 取近 90 天数据，避免回测过久耗时
+    print("🔍 计算今日增强风险信号（完整风控逻辑）...")
+    today_str = datetime.date.today().strftime('%Y-%m-%d')
+    start_str = (datetime.date.today() - datetime.timedelta(days=90)).strftime('%Y-%m-%d')
 
-    if signals_df.empty:
-        return None, "信号计算结果为空"
+    results = strategy.backtest_with_enhanced_risk_control(
+        initial_capital=10_000_000,
+        trading_cost=0.0001,
+        start_date=start_str,
+        end_date=today_str,
+    )
 
-    last = signals_df.iloc[-1]
+    if results.empty:
+        return None, "回测结果为空"
+
+    last = results.iloc[-1]
     today_date = last['date']
-    position = last.get('position', '无数据')
-    best_momentum = last.get('best_momentum', float('nan'))
-    ranked = last.get('ranked_assets', [])
 
-    # 构建 Top5 排行
+    # --- 今日实际持仓信号（风控后） ---
+    actual_position = last.get('actual_position', '无数据')    # 当前实际持仓
+    signal_position = last.get('position', '无数据')           # 动量信号（次日执行）
+    best_momentum   = last.get('best_momentum', float('nan'))
+    risk_exit_today = bool(last.get('risk_exit', 0))
+
+    # --- 从 calculate_enhanced_signals 获取完整排行和风险细节 ---
+    signals_df = strategy.calculate_enhanced_signals()
+    sig_last = signals_df.iloc[-1] if not signals_df.empty else {}
+
+    ranked = sig_last.get('ranked_assets', []) if hasattr(sig_last, 'get') else []
+
+    # 构建 Top5 排行（显示调整后动量）
     top5 = []
+    medal_emoji = ["🥇", "🥈", "🥉", "4️⃣", "5️⃣"]
     for i, (name, mom) in enumerate(ranked[:5]):
-        emoji = "🥇🥈🥉4️⃣5️⃣"[i]
-        top5.append(f"{emoji} {name}: {mom:.2f}%")
+        medal = medal_emoji[i] if i < len(medal_emoji) else f"{i+1}."
+        top5.append(f"{medal} {name}: {mom:+.2f}%")
 
-    result = {
-        "date": today_date.strftime('%Y-%m-%d') if hasattr(today_date, 'strftime') else str(today_date),
-        "position": position,
-        "best_momentum": round(float(best_momentum), 2) if best_momentum == best_momentum else 0,
-        "top5": top5,
-        "ranked_assets": ranked,
-        "is_empty": position in ['空仓', '无数据'],
-    }
+    # --- 提取风险警告（峰值回撤 / 动量衰减）---
+    risk_warnings = []
+    if hasattr(sig_last, 'get'):
+        for name, _ in ranked[:8]:
+            # 峰值回撤警告
+            drawdown_key = f'{name}_peak_drawdown'
+            dd = sig_last.get(drawdown_key, None)
+            if dd is not None and not (dd != dd) and dd <= -STRATEGY_CONFIG['peak_drawdown_threshold'] * 100:
+                level = "🚨强制退出" if dd <= -STRATEGY_CONFIG['peak_drawdown_exit_threshold'] * 100 else "⚠️预警"
+                risk_warnings.append(f"{level} {name} 峰值回撤 {dd:.1f}%")
+
+            # 动量衰减警告
+            decay_key = f'{name}_momentum_decay'
+            if sig_last.get(decay_key, False):
+                risk_warnings.append(f"📉 {name} 短期动量衰减")
 
     ds.close_wind()
+
+    result = {
+        "date":            today_date.strftime('%Y-%m-%d') if hasattr(today_date, 'strftime') else str(today_date),
+        "actual_position": actual_position,   # 当前持仓（已经过风控）
+        "signal_position": signal_position,   # 明日信号（动量排名）
+        "best_momentum":   round(float(best_momentum), 2) if best_momentum == best_momentum else 0,
+        "top5":            top5,
+        "ranked_assets":   ranked,
+        "risk_exit_today": risk_exit_today,
+        "risk_warnings":   risk_warnings,
+        "is_empty":        actual_position in ['空仓', '无数据'],
+    }
     return result, None
 
 
@@ -155,47 +197,83 @@ def get_today_signal():
 
 def format_message(result: dict, fmt='text') -> tuple[str, str]:
     """
-    格式化推送消息
+    格式化推送消息（含增强风险信息）
     返回 (title, body)
     """
-    date_str = result['date']
-    position = result['position']
-    momentum = result['best_momentum']
-    top5_lines = '\n'.join(result['top5'])
+    date_str        = result['date']
+    actual_pos      = result['actual_position']
+    signal_pos      = result['signal_position']
+    momentum        = result['best_momentum']
+    top5_lines      = '\n'.join(result['top5'])
+    risk_exit       = result.get('risk_exit_today', False)
+    risk_warnings   = result.get('risk_warnings', [])
 
-    if result['is_empty']:
-        action = "⚠️ 今日建议：空仓观望"
+    # 当前持仓行
+    if actual_pos in ('空仓', '无数据'):
+        holding_line = "📭 当前持仓：空仓"
+    else:
+        holding_line = f"📦 当前持仓：{actual_pos}"
+
+    # 明日信号行
+    if signal_pos in ('空仓', '无数据'):
+        signal_line = "⚠️ 明日信号：空仓（建议观望）"
         pos_display = "空仓"
     else:
-        action = f"✅ 今日建议：持仓 {position}"
-        pos_display = position
+        signal_line = f"✅ 明日信号：{signal_pos}"
+        pos_display = signal_pos
 
-    title = f"📈 动量策略信号 {date_str} | {pos_display}"
+    # 风控触发行
+    risk_exit_line = "🚨 今日风控：触发强制退出！" if risk_exit else ""
+
+    # 风险警告块
+    if risk_warnings:
+        warn_block = "\n⚠️ 风险预警\n" + '\n'.join(f"  {w}" for w in risk_warnings)
+    else:
+        warn_block = ""
+
+    title = f"📈 动量信号 {date_str} | {pos_display}"
 
     if fmt == 'html':
+        warn_html = ""
+        if risk_warnings:
+            items = ''.join(f"<li>{w}</li>" for w in risk_warnings)
+            warn_html = f"<hr><h4>⚠️ 风险预警</h4><ul>{items}</ul>"
+        risk_exit_html = f'<p style="color:red;"><b>{risk_exit_line}</b></p>' if risk_exit else ""
+
         body = f"""
-<h3>📊 动量策略 · 每日信号</h3>
+<h3>📊 增强风险管理动量策略 · 每日信号</h3>
 <p><b>日期：</b>{date_str}</p>
-<p><b>持仓信号：</b>{action}</p>
-<p><b>最强动量：</b>{momentum:.2f}%</p>
+<p>{holding_line}</p>
+<p>{signal_line}</p>
+<p><b>最强动量：</b>{momentum:+.2f}%</p>
+{risk_exit_html}
+{warn_html}
 <hr>
-<h4>📋 动量排行 Top5</h4>
+<h4>📋 动量排行 Top5（风险调整后）</h4>
 <pre>{top5_lines}</pre>
 <hr>
-<p style="color:gray;font-size:12px;">此为自动推送，数据来源：新浪财经（AKShare）</p>
+<p style="color:gray;font-size:12px;">
+  策略：EnhancedRiskMomentumStrategy | 数据：新浪财经(AKShare)<br>
+  风控：峰值回撤 {STRATEGY_CONFIG['peak_drawdown_exit_threshold']*100:.0f}% 强退 ·
+  动量衰减检测 · 冷却期 {STRATEGY_CONFIG.get('cooldown_days',5)}天
+</p>
 """
     else:
-        body = f"""📊 动量策略 · 每日信号
+        risk_exit_str = f"\n{risk_exit_line}" if risk_exit else ""
+        body = f"""📊 增强风险管理动量策略 · 每日信号
 
 📅 日期：{date_str}
-{action}
-最强动量：{momentum:.2f}%
+{holding_line}
+{signal_line}
+最强动量：{momentum:+.2f}%{risk_exit_str}{warn_block}
 
-📋 动量排行 Top5
+📋 动量排行 Top5（风险调整后）
 {top5_lines}
 
 ---
-数据来源：新浪财经（AKShare）
+策略：EnhancedRiskMomentumStrategy
+风控：峰值回撤{STRATEGY_CONFIG['peak_drawdown_exit_threshold']*100:.0f}%强退 | 动量衰减检测 | 冷却期
+数据：新浪财经 (AKShare)
 """
     return title, body
 
