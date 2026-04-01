@@ -11,6 +11,7 @@ jobs:
   push-signal:
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    environment: action  
 
     steps:
       # 1. 检出代码
